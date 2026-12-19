@@ -1,0 +1,18 @@
+# Static analysis profile for the bootloader core and the tools.
+#  - misc-include-cleaner and bugprone-easily-swappable-parameters are style noise for C;
+#  - the "insecure API" analyzer check demands the optional C11 Annex K functions (memcpy_s, ...),
+#    which no embedded libc provides;
+#  - the padding check is a memory-layout hint, irrelevant for these tables.
+Checks: >
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -clang-analyzer-optin.performance.Padding,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  cert-*,
+  misc-*,
+  -misc-include-cleaner,
+  performance-*,
+  portability-*
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(include/fg|sim|tools)/.*'

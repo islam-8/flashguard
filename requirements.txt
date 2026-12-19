@@ -1,0 +1,14 @@
+# Python packages used by the host tools and by the pytest suites.
+# Exact versions are the ones the project was verified with (Python 3.13).
+#
+#   python3 -m venv .venv && . .venv/bin/activate
+#   pip install -r requirements.txt
+#
+# The C code, the bootloader and the C test suites need none of them: only `cmake`, `ninja` and a C11
+# compiler. The Python packages are needed for the gateway/flasher tools (tools/*.py), for the
+# cross-check against independent implementations and for the system tests.
+python-can==4.6.1
+can-isotp==2.0.7
+udsoncan==1.26.1
+cryptography==50.0.1
+pytest==9.1.1

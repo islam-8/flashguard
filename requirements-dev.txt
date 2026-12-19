@@ -1,0 +1,7 @@
+# Extra tools for the quality gates (coverage report). Everything in requirements.txt is included.
+#
+#   pip install -r requirements-dev.txt
+#
+# clang-tidy, clang-format and valgrind come from the operating system, not from pip.
+-r requirements.txt
+gcovr==8.9

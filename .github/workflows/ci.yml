@@ -1,0 +1,233 @@
+name: CI
+
+# Everything runs on a stock Linux runner: no CAN hardware, no kernel modules, no root.
+# Every command below is the one documented in README.md and was run locally before it was written here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Mutation testing is the slowest gate: once a week, on Monday at 03:17 UTC
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  # The C suites (unit + integration, 154 cases) with both compilers and both optimisation levels,
+  # warnings as errors.
+  # ---------------------------------------------------------------------------------------------
+  c-suites:
+    name: C suites (${{ matrix.cc }}, ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        build_type: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build clang
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_C_COMPILER=${{ matrix.cc }}
+          -DFG_PYTHON_TESTS=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 2
+
+  # ---------------------------------------------------------------------------------------------
+  # AddressSanitizer + UndefinedBehaviorSanitizer (undefined behaviour aborts the test).
+  # ---------------------------------------------------------------------------------------------
+  sanitizers:
+    name: C suites under ASan and UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFG_SANITIZE=ON -DFG_PYTHON_TESTS=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure -j 2
+
+  # ---------------------------------------------------------------------------------------------
+  # Line / function / branch coverage of the production sources (src/) by the C suites.
+  # ---------------------------------------------------------------------------------------------
+  coverage:
+    name: Coverage of src/
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+          python3 -m pip install -r requirements-dev.txt
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFG_COVERAGE=ON -DFG_PYTHON_TESTS=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 2
+      # The Ed25519 field-multiplication loop runs more than 2^31 times, which overflows gcov's 32-bit
+      # sanity check (GCC bug 68080); the threshold is raised so that the counters are taken as they are.
+      - name: Report and enforce thresholds
+        run: |
+          mkdir -p coverage
+          gcovr -r . --object-directory build --filter 'src/' \
+            --gcov-suspicious-hits-threshold 1000000000000 \
+            --print-summary --txt coverage/summary.txt \
+            --html-details coverage/index.html \
+            --fail-under-line 95 --fail-under-branch 85 --fail-under-function 98
+          { echo '### Coverage of `src/` by the C suites'; echo '```'; cat coverage/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------------------------
+  # Python suites: cross-check against OpenSSL / hashlib / zlib, system tests with the real-time ECU
+  # simulator, the CLI tests and the hygiene tests of the target code.
+  # ---------------------------------------------------------------------------------------------
+  python-suites:
+    name: Cross-check, system and hygiene suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build clang
+          python3 -m pip install -r requirements.txt
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -G Ninja
+          cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -L python
+
+  # ---------------------------------------------------------------------------------------------
+  # Static analysis (clang-tidy with warnings as errors, see .clang-tidy) and the freestanding checks of
+  # the target code (no libc beyond mem*, no heap, no floating point, no I/O, cross-compiled for
+  # Cortex-M0+/M3/M4/M33 and RV32IMC, code size budget).
+  # ---------------------------------------------------------------------------------------------
+  static-analysis:
+    name: clang-tidy and target-code checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build clang clang-tidy
+      - name: Configure (compilation database)
+        run: cmake -S . -B build -G Ninja -DFG_PYTHON_TESTS=OFF
+      - name: clang-tidy
+        run: clang-tidy -p build --quiet src/*/*.c sim/*.c tools/*.c
+      - name: Target code is freestanding, allocation-free and fits its budget
+        run: |
+          { echo '### Target code size (Cortex-M3, `-Os`)'; python3 scripts/check_target_code.py --require-cross --markdown; } | tee -a "$GITHUB_STEP_SUMMARY"
+          test "${PIPESTATUS[0]}" -eq 0
+
+  # ---------------------------------------------------------------------------------------------
+  # Requirements traceability and the end-to-end demonstration (which is also a smoke test).
+  # ---------------------------------------------------------------------------------------------
+  traceability-and-demo:
+    name: Traceability and demonstration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+          python3 -m pip install -r requirements.txt
+      - name: Every requirement has a test, every test names its requirements, the matrix is current
+        run: python3 scripts/check_traceability.py --check
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DFG_PYTHON_TESTS=OFF
+          cmake --build build
+      - name: Demonstration (40 checked steps on the virtual ECU)
+        run: scripts/demo.sh
+
+  # ---------------------------------------------------------------------------------------------
+  # Mutation testing: 21 deliberate defects in the security-relevant code, each of which the C suites
+  # must detect. Weekly and on demand (about ten minutes).
+  # ---------------------------------------------------------------------------------------------
+  mutation:
+    name: Mutation testing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Every mutation site still exists
+        run: python3 scripts/mutation_check.py --check
+      - name: Run all mutants (a surviving mutant fails the job)
+        run: python3 scripts/mutation_check.py --json mutation.json | tee mutation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-report
+          path: |
+            mutation.json
+            mutation.log
+          if-no-files-found: ignore
